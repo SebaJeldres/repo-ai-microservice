@@ -3,3 +3,11 @@ uvicorn==0.28.0
 langchain==0.1.12
 chromadb==0.4.24
 redis==5.0.3
+
+# Dependencias para Gemini y lectura de archivos
+google-genai>=0.1.1
+pydantic>=2.6.0
+python-multipart>=0.0.9
+pillow>=10.2.0
+pypdf>=4.0.0
+python-dotenv>=1.0.1
