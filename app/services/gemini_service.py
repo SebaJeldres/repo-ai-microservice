@@ -23,7 +23,7 @@ class GeminiInvoiceService:
 
         # Llamada estructurada a Gemini 2.5 / 1.5 Flash
         response = self.client.models.generate_content(
-            model='gemini-2.0-flash',
+            model='gemini-3.6-flash',
             contents=[
                 types.Part.from_bytes(
                     data=file_bytes,
