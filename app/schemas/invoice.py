@@ -9,6 +9,8 @@ class InvoiceItem(BaseModel):
     total_price: float = Field(..., description="Precio total por la línea del producto (cantidad x precio unitario)")
 
 class ExtractedInvoiceData(BaseModel):
-    document_number: Optional[str] = Field(None, description="Número de folio, boleta o factura")
-    supplier_name: Optional[str] = Field(None, description="Nombre de la empresa emuidora/proveedor")
+    invoice_number: Optional[str] = Field(None, description="Número de folio, boleta o factura (ejemplo: FAC-202608-002)")
+    supplier_name: Optional[str] = Field(None, description="Nombre de la empresa emisora/proveedor")
+    issue_date: Optional[str] = Field(None, description="Fecha de emisión del documento en formato YYYY-MM-DD")
+    total_amount: Optional[float] = Field(None, description="Monto total final a pagar en la factura")
     items: List[InvoiceItem] = Field(..., description="Lista de todos los productos extraídos del documento")
