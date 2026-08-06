@@ -104,3 +104,31 @@ async def vectorize_invoice(request: VectorizeRequest):
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Error en la vectorización: {str(e)}"
         )
+
+@router.get("/invoices")
+def get_all_vectorized_invoices():
+    try:
+        client = chromadb.PersistentClient(path='/app/chroma_db')
+        collection = client.get_collection(name='invoices_collection')
+        
+        # Pedimos explícitamente incluir metadatas y documents
+        results = collection.get(include=["metadatas", "documents"])
+        
+        items = []
+        ids = results.get("ids", [])
+        metadatas = results.get("metadatas", [])
+        documents = results.get("documents", [])
+        
+        for i in range(len(ids)):
+            items.append({
+                "id": ids[i],
+                "metadata": metadatas[i] if i < len(metadatas) and metadatas[i] else {},
+                "document": documents[i] if i < len(documents) and documents[i] else ""
+            })
+        
+        return {
+            "total": len(items),
+            "data": items
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error al consultar ChromaDB: {str(e)}")
