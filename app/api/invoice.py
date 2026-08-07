@@ -4,6 +4,7 @@ from fastapi import APIRouter, UploadFile, File, HTTPException, status
 from pydantic import BaseModel
 import chromadb
 from google import genai
+from google.genai import types
 
 from app.services.gemini_service import GeminiInvoiceService
 from app.schemas.invoice import ExtractedInvoiceData
@@ -15,8 +16,6 @@ invoice_service = GeminiInvoiceService()
 # Inicialización de Clientes para Vectorización
 # -------------------------------------------------------------------
 api_key = os.getenv("GEMINI_API_KEY")
-
-# Inicializamos el cliente oficial de google-genai
 genai_client = genai.Client(api_key=api_key) if api_key else genai.Client()
 
 chroma_client = chromadb.PersistentClient(path="/app/chroma_db")
@@ -27,6 +26,30 @@ class VectorizeRequest(BaseModel):
     invoice_id: int
     document_text: str
     metadata: Dict[str, Any]
+
+
+class QueryRequest(BaseModel):
+    question: str
+
+
+# -------------------------------------------------------------------
+# Helper: Función para generar Embeddings de forma consistente
+# -------------------------------------------------------------------
+def get_embedding(text: str) -> list:
+    for model_name in ["models/gemini-embedding-001", "models/gemini-embedding-2-preview"]:
+        try:
+            response = genai_client.models.embed_content(
+                model=model_name,
+                contents=text,
+            )
+            if hasattr(response, "embeddings") and response.embeddings:
+                return response.embeddings[0].values
+            elif hasattr(response, "embedding") and response.embedding:
+                return response.embedding.values
+        except Exception as embed_err:
+            print(f"Intento con {model_name} falló: {embed_err}")
+            continue
+    raise ValueError("No se pudo obtener el vector de embeddings.")
 
 
 # -------------------------------------------------------------------
@@ -59,32 +82,9 @@ async def process_invoice(file: UploadFile = File(...)):
 @router.post("/vectorize")
 async def vectorize_invoice(request: VectorizeRequest):
     try:
-        embedding_vector = None
-        
-        # Probamos con el modelo exacto que confirmó tu API Key
-        for model_name in ["models/gemini-embedding-001", "models/gemini-embedding-2-preview"]:
-            try:
-                response = genai_client.models.embed_content(
-                    model=model_name,
-                    contents=request.document_text,
-                )
-                
-                if hasattr(response, "embeddings") and response.embeddings:
-                    embedding_vector = response.embeddings[0].values
-                    break
-                elif hasattr(response, "embedding") and response.embedding:
-                    embedding_vector = response.embedding.values
-                    break
-            except Exception as embed_err:
-                print(f"Intento con {model_name} falló: {embed_err}")
-                continue
-
-        if not embedding_vector:
-            raise ValueError("No se pudo obtener el vector de embeddings con los modelos disponibles.")
-
+        embedding_vector = get_embedding(request.document_text)
         doc_id = f"invoice_{request.invoice_id}"
 
-        # Guardar en ChromaDB
         collection.upsert(
             documents=[request.document_text],
             embeddings=[embedding_vector],
@@ -105,15 +105,11 @@ async def vectorize_invoice(request: VectorizeRequest):
             detail=f"Error en la vectorización: {str(e)}"
         )
 
+
 @router.get("/invoices")
 def get_all_vectorized_invoices():
     try:
-        client = chromadb.PersistentClient(path='/app/chroma_db')
-        collection = client.get_collection(name='invoices_collection')
-        
-        # Pedimos explícitamente incluir metadatas y documents
         results = collection.get(include=["metadatas", "documents"])
-        
         items = []
         ids = results.get("ids", [])
         metadatas = results.get("metadatas", [])
@@ -132,3 +128,87 @@ def get_all_vectorized_invoices():
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error al consultar ChromaDB: {str(e)}")
+
+
+@router.post("/rag/query")
+async def rag_query(payload: QueryRequest):
+    question = payload.question.strip()
+    
+    if not question:
+        raise HTTPException(status_code=400, detail="La pregunta no puede estar vacía.")
+
+    try:
+        # 1. Convertir la PREGUNTA en Vector usando el mismo modelo de embedding
+        query_vector = get_embedding(question)
+
+        # 2. Búsqueda por Similitud mediante VECTORES en ChromaDB
+        results = collection.query(
+            query_embeddings=[query_vector],
+            n_results=3
+        )
+
+        documents = results.get("documents", [[]])[0]
+        distances = results.get("distances", [[]])[0]
+        metadatas = results.get("metadatas", [[]])[0]
+
+        # 3. Umbral Anti-Alucinación
+        MAX_DISTANCE_THRESHOLD = 1.25 
+        valid_contexts = []
+        sources = []
+
+        for doc, dist, meta in zip(documents, distances, metadatas):
+            if dist <= MAX_DISTANCE_THRESHOLD:
+                valid_contexts.append(doc)
+                sources.append({
+                    "invoice_number": meta.get("invoice_number", "N/A"),
+                    "supplier_name": meta.get("supplier_name", "Desconocido"),
+                    "distance": round(dist, 4)
+                })
+
+        if not valid_contexts:
+            return {
+                "answer": "No encontré información relevante en los documentos y facturas registrados para responder a tu consulta.",
+                "sources": [],
+                "found_context": False
+            }
+
+        # 4. Prompt Estricto y Generación mediante el cliente genai_client
+        context_text = "\n\n---\n\n".join(valid_contexts)
+
+        system_instruction = """
+        Eres un Asistente de Auditoría e Inventario experto y riguroso.
+        Tu regla fundamental es responder ÚNICAMENTE utilizando la información provista en la sección CONTEXTO.
+
+        REGLAS STRICTAS:
+        1. Si la respuesta a la pregunta NO se encuentra explícitamente en el CONTEXTO, responde estrictamente: "No dispongo de esa información en las facturas y documentos registrados."
+        2. NUNCA asumas, inventes, ni utilices conocimientos previos externos al CONTEXTO.
+        3. Sé preciso con montos, fechas, nombres de proveedores y cantidades de productos.
+        4. Mantén un tono profesional, claro y conciso.
+        """
+
+        user_prompt = f"""
+        CONTEXTO EXTRAÍDO DE LA BASE DE DATOS VECTORIAL:
+        {context_text}
+
+        PREGUNTA DEL USUARIO:
+        {question}
+        """
+
+        response = genai_client.models.generate_content(
+            model="gemini-3.6-flash",  # Usando el SDK oficial nuevo
+            contents=user_prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                temperature=0.1
+            )
+        )
+
+        return {
+            "answer": response.text,
+            "sources": sources,
+            "found_context": True
+        }
+
+    except Exception as e:
+        print(f"Error en RAG Query: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Error procesando la consulta: {str(e)}")
