@@ -138,30 +138,38 @@ async def rag_query(payload: QueryRequest):
         raise HTTPException(status_code=400, detail="La pregunta no puede estar vacía.")
 
     try:
-        # 1. Convertir la PREGUNTA en Vector usando el mismo modelo de embedding
-        query_vector = get_embedding(question)
+        # Detectar si la pregunta busca orden cronológico o listado global
+        temporal_keywords = ["última", "ultima", "más reciente", "mas reciente", "primera", "historial", "todas", "resumen"]
+        is_temporal_query = any(kw in question.lower() for kw in temporal_keywords)
 
-        # 2. Búsqueda por Similitud mediante VECTORES en ChromaDB
-        results = collection.query(
-            query_embeddings=[query_vector],
-            n_results=3
-        )
+        if is_temporal_query:
+            # Para consultas temporales o globales, recuperamos más contexto para poder comparar fechas
+            all_data = collection.get(include=["documents", "metadatas"])
+            documents = all_data.get("documents", [])
+            metadatas = all_data.get("metadatas", [])
+            distances = [0.0] * len(documents)  # Distancia ficticia
+        else:
+            # Búsqueda vectorial tradicional por similitud
+            query_vector = get_embedding(question)
+            results = collection.query(
+                query_embeddings=[query_vector],
+                n_results=5
+            )
+            documents = results.get("documents", [[]])[0]
+            distances = results.get("distances", [[]])[0]
+            metadatas = results.get("metadatas", [[]])[0]
 
-        documents = results.get("documents", [[]])[0]
-        distances = results.get("distances", [[]])[0]
-        metadatas = results.get("metadatas", [[]])[0]
-
-        # 3. Umbral Anti-Alucinación
+        # Umbral Anti-Alucinación (solo aplica para búsquedas vectoriales)
         MAX_DISTANCE_THRESHOLD = 1.25 
         valid_contexts = []
         sources = []
 
         for doc, dist, meta in zip(documents, distances, metadatas):
-            if dist <= MAX_DISTANCE_THRESHOLD:
+            if is_temporal_query or dist <= MAX_DISTANCE_THRESHOLD:
                 valid_contexts.append(doc)
                 sources.append({
-                    "invoice_number": meta.get("invoice_number", "N/A"),
-                    "supplier_name": meta.get("supplier_name", "Desconocido"),
+                    "invoice_number": meta.get("invoice_number", "N/A") if meta else "N/A",
+                    "supplier_name": meta.get("supplier_name", "Desconocido") if meta else "Desconocido",
                     "distance": round(dist, 4)
                 })
 
@@ -172,19 +180,23 @@ async def rag_query(payload: QueryRequest):
                 "found_context": False
             }
 
-        # 4. Prompt Estricto y Generación mediante el cliente genai_client
+        # Prompt Estricto
         context_text = "\n\n---\n\n".join(valid_contexts)
 
         system_instruction = """
-        Eres un Asistente de Auditoría e Inventario experto y riguroso.
-        Tu regla fundamental es responder ÚNICAMENTE utilizando la información provista en la sección CONTEXTO.
+            Eres un Asistente de Auditoría e Inventario experto y riguroso.
+            Tu regla fundamental es responder ÚNICAMENTE utilizando la información provista en la sección CONTEXTO.
 
-        REGLAS STRICTAS:
-        1. Si la respuesta a la pregunta NO se encuentra explícitamente en el CONTEXTO, responde estrictamente: "No dispongo de esa información en las facturas y documentos registrados."
-        2. NUNCA asumas, inventes, ni utilices conocimientos previos externos al CONTEXTO.
-        3. Sé preciso con montos, fechas, nombres de proveedores y cantidades de productos.
-        4. Mantén un tono profesional, claro y conciso.
-        """
+            EQUIVALENCIAS TERMINOLÓGICAS:
+            - Precio = Valor Total = Monto Total = Costo = Dinero.
+            - Proveedor = Empresa Emisora = Vendedor = Marca.
+            - Cliente = Empresa Receptora = Comprador.
+
+            REGLAS ESTRUCTURALES Y TEMPORALES:
+            1. Analiza el contexto entendiendo las equivalencias terminológicas anteriores.
+            2. Para preguntas temporales ("última", "más reciente"), compara las fechas correspondientes (Emisión vs Registro).
+            3. Si la respuesta NO se encuentra en el CONTEXTO, responde estrictamente: "No dispongo de esa información en las facturas y documentos registrados."
+            """
 
         user_prompt = f"""
         CONTEXTO EXTRAÍDO DE LA BASE DE DATOS VECTORIAL:
@@ -195,7 +207,7 @@ async def rag_query(payload: QueryRequest):
         """
 
         response = genai_client.models.generate_content(
-            model="gemini-3.6-flash",  # Usando el SDK oficial nuevo
+            model="gemini-3.6-flash",
             contents=user_prompt,
             config=types.GenerateContentConfig(
                 system_instruction=system_instruction,
@@ -203,10 +215,16 @@ async def rag_query(payload: QueryRequest):
             )
         )
 
+        answer_text = response.text or ""
+
+        # Limpiar fuentes si la respuesta indica que no encontró información
+        is_negative = "no dispongo de esa información" in answer_text.lower() or "no encontré información" in answer_text.lower()
+        final_sources = [] if is_negative else sources
+
         return {
-            "answer": response.text,
-            "sources": sources,
-            "found_context": True
+            "answer": answer_text,
+            "sources": final_sources,
+            "found_context": not is_negative
         }
 
     except Exception as e:
