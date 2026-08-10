@@ -195,8 +195,20 @@ async def rag_query(payload: QueryRequest):
             REGLAS ESTRUCTURALES Y TEMPORALES:
             1. Analiza el contexto entendiendo las equivalencias terminológicas anteriores.
             2. Para preguntas temporales ("última", "más reciente"), compara las fechas correspondientes (Emisión vs Registro).
-            3. Si la respuesta NO se encuentra en el CONTEXTO, responde estrictamente: "No dispongo de esa información en las facturas y documentos registrados."
+            3. Si la respuesta NO se encuentra en el CONTEXTO, responde strictly: "No dispongo de esa información en las facturas y documentos registrados."
+
+            INSTRUCCIONES DE FORMATO OBLIGATORIAS:
+            1. Si la consulta involucra listar, comparar o resumir 2 o más facturas o productos, DEBES responder SIEMPRE utilizando una TABLA MARKDOWN.
+            2. Utiliza exactamente este formato de tabla:
+
+            | N° Factura | Fecha Emisión | Proveedor | Total |
+            | --- | --- | --- | --- |
+            | FAC-202608-002 | 2026-08-03 | DISTRIBUIDORA DE ALIMENTOS | $86,870.00 |
+
+            3. No uses listas con asteriscos (*) ni encabezados (###) para desglosar facturas si se pueden resumir en una tabla.
             """
+
+            
 
         user_prompt = f"""
         CONTEXTO EXTRAÍDO DE LA BASE DE DATOS VECTORIAL:
